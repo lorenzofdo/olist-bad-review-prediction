@@ -1,3 +1,4 @@
+import os
 import pickle
 from pathlib import Path
 
@@ -8,11 +9,10 @@ from shapely.geometry import MultiPoint
 
 from sklearn.base import clone
 from sklearn.compose import ColumnTransformer
-from sklearn.dummy import DummyClassifier
-from sklearn.ensemble import RandomForestClassifier, StackingClassifier
+from sklearn.ensemble import StackingClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import GridSearchCV, TimeSeriesSplit
+from sklearn.model_selection import GridSearchCV
 from sklearn.metrics import (
     accuracy_score,
     average_precision_score,
@@ -22,37 +22,23 @@ from sklearn.metrics import (
     recall_score,
     roc_auc_score,
 )
-from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
-from sklearn.tree import DecisionTreeClassifier
 
-try:
-    from xgboost import XGBClassifier
-
-    HAS_XGB = True
-except Exception:
-    HAS_XGB = False
-
-try:
-    from lightgbm import LGBMClassifier
-
-    HAS_LGBM = True
-except Exception:
-    HAS_LGBM = False
-
-try:
-    from catboost import CatBoostClassifier
-
-    HAS_CATBOOST = True
-except Exception:
-    HAS_CATBOOST = False
-
+from features import (
+    add_history_features,
+    calendar_delay_days,
+    decision_time,
+    purge_unlabelled,
+    purged_time_series_splits,
+)
+from model_registry import HAS_CATBOOST, HAS_LGBM, HAS_XGB, get_model_registry
 
 DATA_DIR = Path("olist")
 CACHE_DIR = Path("artifacts")
 CACHE_PATH = CACHE_DIR / "dashboard_artifacts.pkl"
-CACHE_VERSION = "v3_grid_roi_hypotheses_geo_clip"
+CACHE_VERSION = "v4_point_in_time_history"
+N_JOBS = min(8, os.cpu_count() or 1)
 BUSINESS_GAIN_TRUE_POSITIVE = 25
 BUSINESS_COST_PER_FLAG = 4
 
@@ -193,7 +179,7 @@ def build_model_dataframe(data):
     )
 
     model_df = (
-        orders.merge(reviews_agg[["order_id", "bad_review"]], on="order_id", how="inner")
+        orders.merge(reviews_agg[["order_id", "bad_review", "review_answer_timestamp"]], on="order_id", how="inner")
         .merge(item_model_agg, on="order_id", how="left")
         .merge(payments_agg, on="order_id", how="left")
         .merge(customers[["customer_id", "customer_state"]], on="customer_id", how="left")
@@ -207,53 +193,15 @@ def build_model_dataframe(data):
     model_df["purchase_hour"] = model_df["order_purchase_timestamp"].dt.hour
     model_df["purchase_weekday"] = model_df["order_purchase_timestamp"].dt.dayofweek
     model_df["purchase_month"] = model_df["order_purchase_timestamp"].dt.month
-    model_df["delivery_delay_days_realized"] = (
-        (model_df["order_delivered_customer_date"] - model_df["order_estimated_delivery_date"]).dt.total_seconds()
-        / 86400
+    model_df["delivery_delay_days_realized"] = calendar_delay_days(
+        model_df["order_delivered_customer_date"], model_df["order_estimated_delivery_date"]
     )
 
     model_df = model_df.sort_values("order_purchase_timestamp").reset_index(drop=True)
     model_df = model_df[model_df["order_status"].isin(["delivered", "shipped", "invoiced", "processing"])]
 
-    def add_seller_history(group):
-        group = group.sort_values("order_purchase_timestamp").copy()
-        shifted_bad = group["bad_review"].shift(1)
-        shifted_delay = group["delivery_delay_days_realized"].shift(1)
-        group["seller_bad_rate_prior"] = shifted_bad.expanding().mean()
-        group["seller_bad_rate_last20"] = shifted_bad.rolling(20, min_periods=5).mean()
-        group["seller_avg_delay_last20"] = shifted_delay.rolling(20, min_periods=5).mean()
-        group["seller_volume_prior"] = np.arange(len(group))
-        prev_bad_time = group["order_purchase_timestamp"].where(group["bad_review"].eq(1)).ffill().shift(1)
-        group["seller_days_since_last_bad"] = (
-            (group["order_purchase_timestamp"] - prev_bad_time).dt.total_seconds() / 86400
-        )
-        return group
-
-    def add_category_history(group):
-        group = group.sort_values("order_purchase_timestamp").copy()
-        group["category_bad_rate_prior"] = group["bad_review"].shift(1).expanding().mean()
-        return group
-
-    model_df = (
-        model_df.groupby("seller_id", group_keys=False).apply(add_seller_history)
-        .groupby("product_category", group_keys=False)
-        .apply(add_category_history)
-        .sort_values("order_purchase_timestamp")
-        .reset_index(drop=True)
-    )
-
-    hist_cols = [
-        "seller_bad_rate_prior",
-        "seller_bad_rate_last20",
-        "seller_avg_delay_last20",
-        "seller_volume_prior",
-        "seller_days_since_last_bad",
-        "category_bad_rate_prior",
-    ]
-    for col in hist_cols:
-        model_df[col] = model_df[col].fillna(model_df[col].median())
-
-    return model_df
+    model_df = model_df.reset_index(drop=True)
+    return add_history_features(model_df)
 
 
 def prepare_split(model_df):
@@ -292,9 +240,11 @@ def prepare_split(model_df):
     train_end = int(n_total * 0.70)
     valid_end = int(n_total * 0.85)
 
-    train_df = model_data.iloc[:train_end].copy()
     valid_df = model_data.iloc[train_end:valid_end].copy()
     test_df = model_data.iloc[valid_end:].copy()
+    # A label only exists once the review is answered, so later answers are purged
+    train_df = purge_unlabelled(model_data.iloc[:train_end], decision_time(valid_df).min())
+    train_full_df = purge_unlabelled(model_data.iloc[:valid_end], decision_time(test_df).min())
 
     X_train = train_df[feature_cols].copy()
     y_train = train_df[target_col].copy()
@@ -366,6 +316,8 @@ def prepare_split(model_df):
         "y_valid": y_valid,
         "X_test": X_test,
         "y_test": y_test,
+        "X_train_full": train_full_df[feature_cols].copy(),
+        "y_train_full": train_full_df[target_col].copy(),
         "train_df": train_df,
         "valid_df": valid_df,
         "test_df": test_df,
@@ -374,93 +326,9 @@ def prepare_split(model_df):
     }
 
 
-def get_model_registry():
-    registry = {
-        "Dummy": {"estimator": DummyClassifier(strategy="prior"), "grid": {}},
-        "Decision Tree": {
-            "estimator": DecisionTreeClassifier(random_state=42, class_weight="balanced"),
-            "grid": {
-                "clf__max_depth": [3, 4, 5, 6],
-                "clf__min_samples_leaf": [80, 150, 250],
-                "clf__criterion": ["gini", "entropy"],
-            },
-        },
-        "Logistic Regression": {
-            "estimator": LogisticRegression(max_iter=1200, class_weight="balanced", solver="liblinear"),
-            "grid": {
-                "clf__C": [0.25, 0.5, 1.0, 2.0, 4.0],
-                "clf__penalty": ["l1", "l2"],
-            },
-        },
-        "Random Forest": {
-            "estimator": RandomForestClassifier(
-                n_estimators=160,
-                random_state=42,
-                n_jobs=1,
-                class_weight="balanced_subsample",
-            ),
-            "grid": {
-                "clf__max_depth": [8, 12, None],
-                "clf__min_samples_leaf": [3, 6, 12],
-                "clf__max_features": ["sqrt", 0.6],
-            },
-        },
-        "MLP": {
-            "estimator": MLPClassifier(
-                hidden_layer_sizes=(64, 32),
-                max_iter=160,
-                random_state=42,
-                early_stopping=True,
-            ),
-            "grid": {
-                "clf__hidden_layer_sizes": [(64, 32), (128, 64)],
-                "clf__alpha": [1e-4, 5e-4],
-                "clf__learning_rate_init": [1e-3, 5e-4],
-            },
-        },
-    }
-    if HAS_XGB:
-        registry["XGBoost"] = {
-            "estimator": XGBClassifier(eval_metric="logloss", random_state=42, n_jobs=1),
-            "grid": {
-                "clf__n_estimators": [120, 180],
-                "clf__max_depth": [4, 6],
-                "clf__learning_rate": [0.05, 0.08],
-                "clf__subsample": [0.8, 1.0],
-                "clf__colsample_bytree": [0.8, 1.0],
-            },
-        }
-    if HAS_LGBM:
-        registry["LightGBM"] = {
-            "estimator": LGBMClassifier(random_state=42, n_jobs=1, verbose=-1),
-            "grid": {
-                "clf__n_estimators": [120, 180],
-                "clf__learning_rate": [0.05, 0.08],
-                "clf__num_leaves": [31, 63],
-                "clf__subsample": [0.8, 1.0],
-                "clf__colsample_bytree": [0.8, 1.0],
-            },
-        }
-    if HAS_CATBOOST:
-        registry["CatBoost"] = {
-            "estimator": CatBoostClassifier(
-                loss_function="Logloss",
-                eval_metric="AUC",
-                random_seed=42,
-                verbose=False,
-            ),
-            "grid": {
-                "clf__iterations": [120, 180],
-                "clf__depth": [5, 6, 8],
-                "clf__learning_rate": [0.04, 0.08],
-            },
-        }
-    return registry
-
-
 def fit_and_score_models(bundle):
     model_registry = get_model_registry()
-    tscv = TimeSeriesSplit(n_splits=3)
+    tscv = purged_time_series_splits(bundle["train_df"], n_splits=3)
     preprocessor = bundle["preprocessor"]
     X_train = bundle["X_train"]
     y_train = bundle["y_train"]
@@ -487,7 +355,7 @@ def fit_and_score_models(bundle):
                 param_grid=spec["grid"],
                 scoring="average_precision",
                 cv=tscv,
-                n_jobs=1,
+                n_jobs=N_JOBS,
                 refit=True,
                 verbose=0,
             )
@@ -513,6 +381,8 @@ def fit_and_score_models(bundle):
             "best_params": best_params,
             "cv_pr_auc": cv_score,
             "threshold": best_thr,
+            "val_proba": val_proba,
+            "train_proba": best_pipe.predict_proba(X_train)[:, 1],
         }
         grid_rows.append({"model": model_name, "best_params": str(best_params), "cv_pr_auc": cv_score})
 
@@ -540,7 +410,7 @@ def fit_and_score_models(bundle):
             param_grid={"clf__final_estimator__C": [0.5, 1.0, 2.0]},
             scoring="average_precision",
             cv=tscv,
-            n_jobs=1,
+            n_jobs=N_JOBS,
             refit=True,
             verbose=0,
         )
@@ -553,29 +423,26 @@ def fit_and_score_models(bundle):
             "best_params": stack_search.best_params_,
             "cv_pr_auc": stack_search.best_score_,
             "threshold": stack_thr,
+            "val_proba": stack_val_proba,
+            "train_proba": stack_best.predict_proba(X_train)[:, 1],
         }
         grid_rows.append(
             {"model": "Stacking", "best_params": str(stack_search.best_params_), "cv_pr_auc": stack_search.best_score_}
         )
 
     best_model_name = None
-    best_profit = -np.inf
+    best_val_profit = -np.inf
     best_test_metrics = None
 
-    X_train_full = pd.concat([X_train, X_valid], axis=0)
-    y_train_full = pd.concat([y_train, y_valid], axis=0)
+    X_train_full = bundle["X_train_full"]
+    y_train_full = bundle["y_train_full"]
 
     for model_name, meta in best_estimators.items():
         pipe = clone(meta["pipe"])
         pipe.fit(X_train_full, y_train_full)
-        if hasattr(pipe.named_steps["clf"], "predict_proba"):
-            val_proba = pipe.predict_proba(X_valid)[:, 1]
-            test_proba = pipe.predict_proba(X_test)[:, 1]
-        else:
-            val_decision = pipe.decision_function(X_valid)
-            test_decision = pipe.decision_function(X_test)
-            val_proba = (val_decision - val_decision.min()) / (val_decision.max() - val_decision.min() + 1e-9)
-            test_proba = (test_decision - test_decision.min()) / (test_decision.max() - test_decision.min() + 1e-9)
+        # Training and validation scores both come from the model fitted on training only
+        train_proba, val_proba = meta["train_proba"], meta["val_proba"]
+        test_proba = pipe.predict_proba(X_test)[:, 1]
 
         best_thr = meta["threshold"]
         val_pred = (val_proba >= best_thr).astype(int)
@@ -585,6 +452,8 @@ def fit_and_score_models(bundle):
             "threshold": best_thr,
             "best_params": str(meta["best_params"]),
             "cv_pr_auc": meta["cv_pr_auc"],
+            "train_roc_auc": roc_auc_score(y_train, train_proba),
+            "train_pr_auc": average_precision_score(y_train, train_proba),
             "val_roc_auc": roc_auc_score(y_valid, val_proba),
             "val_pr_auc": average_precision_score(y_valid, val_proba),
             "val_f1": f1_score(y_valid, val_pred, zero_division=0),
@@ -605,16 +474,19 @@ def fit_and_score_models(bundle):
         predictions[f"{model_name}__pred"] = test_pred
         feature_importance[model_name] = aggregate_feature_importance(pipe, feature_cols)
 
-        if row["test_profit"] > best_profit:
-            best_profit = row["test_profit"]
+        # The winner is chosen on validation; the test period is only used to report it
+        if row["val_profit"] > best_val_profit:
+            best_val_profit = row["val_profit"]
             best_model_name = model_name
             best_test_metrics = row
 
     leaderboard = pd.DataFrame(leaderboard_rows).sort_values(
-        ["test_profit", "test_pr_auc", "test_f1"], ascending=False
+        ["val_profit", "val_pr_auc", "val_f1"], ascending=False
     )
     grid_summary = pd.DataFrame(grid_rows).sort_values("cv_pr_auc", ascending=False)
-    return leaderboard, predictions, feature_importance, best_model_name, best_test_metrics, grid_summary
+    # Thresholds are explored on validation, so the ROI tab never tunes on the test period
+    roi_df = build_roi_table(y_valid.to_numpy(), best_estimators[best_model_name]["val_proba"])
+    return leaderboard, predictions, feature_importance, best_model_name, best_test_metrics, grid_summary, roi_df
 
 
 def build_geo_state_centroids(geo):
@@ -680,8 +552,7 @@ def build_roi_table(y_true, proba):
     return pd.DataFrame(rows).sort_values("threshold")
 
 
-def build_hypotheses_table(leaderboard, predictions, feature_importance):
-    best_profit_model = leaderboard.sort_values("test_profit", ascending=False).iloc[0]["model"]
+def build_hypotheses_table(leaderboard, predictions, feature_importance, best_profit_model):
     best_pr_model = leaderboard.sort_values("test_pr_auc", ascending=False).iloc[0]["model"]
     fi = feature_importance.get(best_profit_model, pd.DataFrame())
     top_features = fi.head(8)["feature"].tolist() if not fi.empty else []
@@ -722,7 +593,7 @@ def build_hypotheses_table(leaderboard, predictions, feature_importance):
             {
                 "hypothesis": "Targeted intervention beats a random policy.",
                 "status": "Validated",
-                "model_evidence": f"Best-profit model: {best_profit_model}; best PR-AUC model: {best_pr_model}; top 10% capture = {capture_10:.1f}% of bad reviews.",
+                "model_evidence": f"Model chosen on validation: {best_profit_model}; best PR-AUC model: {best_pr_model}; top 10% capture = {capture_10:.1f}% of bad reviews.",
                 "business_implication": "Use the model as a ranking tool for selective intervention, not as a binary blanket policy.",
             },
         ]
@@ -741,11 +612,11 @@ def build_artifacts(force=False):
     model_df = build_model_dataframe(data)
 
     split_bundle = prepare_split(model_df)
-    leaderboard, predictions, feature_importance, best_model_name, best_test_metrics, grid_summary = fit_and_score_models(split_bundle)
+    leaderboard, predictions, feature_importance, best_model_name, best_test_metrics, grid_summary, roi_df = fit_and_score_models(
+        split_bundle
+    )
     split_summary = split_bundle["split_summary"]
-    best_model_proba_col = f"{best_model_name}__proba"
-    roi_df = build_roi_table(predictions["bad_review"].values, predictions[best_model_proba_col].values)
-    hypotheses_df = build_hypotheses_table(leaderboard, predictions, feature_importance)
+    hypotheses_df = build_hypotheses_table(leaderboard, predictions, feature_importance, best_model_name)
 
     state_centroids = build_geo_state_centroids(data["geo"])
     state_geojson, state_shapes = build_geo_state_shapes(data["geo"])

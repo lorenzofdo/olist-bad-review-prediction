@@ -89,7 +89,7 @@ best_model_name = artifacts["best_model_name"]
 availability = artifacts["model_availability"]
 roi_df = artifacts["roi_df"].copy()
 hypotheses_df = artifacts["hypotheses_df"].copy()
-best_profit_row = leaderboard.sort_values("test_profit", ascending=False).iloc[0]
+chosen_row = leaderboard.set_index("model", drop=False).loc[best_model_name]
 best_pr_row = leaderboard.sort_values("test_pr_auc", ascending=False).iloc[0]
 base_bad_rate = predictions["bad_review"].mean()
 cap10_best = capture_at_pct(predictions, f"{best_model_name}__proba", 0.10)
@@ -116,7 +116,7 @@ tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs(
 with tab1:
     st.subheader("Executive Summary")
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Best model by test profit", best_model_name)
+    c1.metric("Model chosen on validation", best_model_name)
     c2.metric("Selected model test profit", f"{selected_metrics['test_profit']:.0f}")
     c3.metric("Selected model ROC-AUC", f"{selected_metrics['test_roc_auc']:.3f}")
     c4.metric("Selected model PR-AUC", f"{selected_metrics['test_pr_auc']:.3f}")
@@ -142,8 +142,8 @@ with tab1:
         f"""
         **Current executive reading**
 
-        - Best model by test profit: `{best_profit_row['model']}` with profit `{best_profit_row['test_profit']:.0f}`.
-        - Best model by PR-AUC: `{best_pr_row['model']}` with PR-AUC `{best_pr_row['test_pr_auc']:.3f}`.
+        - Model chosen on validation: `{best_model_name}`, with a held-out profit score of `{chosen_row['test_profit']:.0f}`.
+        - Highest held-out PR-AUC (for reference, not used to choose): `{best_pr_row['model']}` with PR-AUC `{best_pr_row['test_pr_auc']:.3f}`.
         - With `{model_name}`, flagging the top 10% risk orders captures `{cap10['bad_reviews_captured_pct']:.1f}%`
           of bad reviews, which is `{uplift_capture:.1f}` points above a random 10% policy.
         - This means the dashboard should be used to compare two distinct business questions:
@@ -164,10 +164,10 @@ with tab1:
     with right:
         summary_table = pd.DataFrame(
             [
-                {"Question": "Best for operational payoff", "Answer": best_profit_row["model"]},
-                {"Question": "Best for ranking quality", "Answer": best_pr_row["model"]},
+                {"Question": "Model chosen on validation", "Answer": best_model_name},
+                {"Question": "Highest held-out PR-AUC (reference)", "Answer": best_pr_row["model"]},
                 {"Question": "Top-10% policy capture", "Answer": f"{cap10['bad_reviews_captured_pct']:.1f}%"},
-                {"Question": "Top current driver", "Answer": feature_importance.get(best_profit_row['model'], pd.DataFrame()).head(1)['feature'].iat[0] if not feature_importance.get(best_profit_row['model'], pd.DataFrame()).empty else "n/a"},
+                {"Question": "Top current driver", "Answer": feature_importance.get(best_model_name, pd.DataFrame()).head(1)['feature'].iat[0] if not feature_importance.get(best_model_name, pd.DataFrame()).empty else "n/a"},
             ]
         )
         st.dataframe(summary_table, use_container_width=True, hide_index=True)
@@ -179,6 +179,9 @@ with tab2:
         leaderboard[
             [
                 "model",
+                "val_profit",
+                "train_roc_auc",
+                "val_roc_auc",
                 "test_profit",
                 "test_roc_auc",
                 "test_pr_auc",
@@ -289,6 +292,10 @@ with tab3:
 
 with tab4:
     st.subheader("ROI of intervention")
+    st.caption(
+        "Computed on the validation period. Profit assumes that every flagged bad review is prevented, "
+        "so it is an illustrative score, not money saved."
+    )
     roi_plot = roi_df.copy()
     optimal_roi = roi_plot.loc[roi_plot["roi"].idxmax()] if roi_plot["roi"].notna().any() else None
     left, right = st.columns(2)

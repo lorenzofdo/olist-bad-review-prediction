@@ -10,3 +10,7 @@ geopandas==1.0.1
 shapely==2.0.6
 joblib==1.2.0
 catboost
+pyarrow<21
+matplotlib
+seaborn
+notebook
