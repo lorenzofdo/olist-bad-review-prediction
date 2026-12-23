@@ -1,6 +1,6 @@
 # Olist — Bad Review Prediction
 
-![Python](https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
 ![Streamlit](https://img.shields.io/badge/Streamlit-dashboard-FF4B4B?logo=streamlit&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
@@ -16,29 +16,51 @@ This project predicts which Olist marketplace orders are likely to receive a bad
 
 ## Results at a glance
 
-Chronological 70/15/15 split; all figures come from the outputs of `notebook_olist_integrated_business.ipynb` (test set).
+Chronological 70/15/15 split; model figures come from the outputs of `notebook_olist_integrated_business.ipynb` and lateness figures from `notebook_eda_domain.ipynb`. The model and its threshold are chosen on validation; the test columns are only for measurement.
 
-| Model | Test ROC-AUC | Test PR-AUC | Test F1 | Profit (R$) |
+| Model | Validation profit | Test ROC-AUC | Test PR-AUC | Test profit |
 |---|---|---|---|---|
-| **XGBoost** (best profit) | 0.625 | 0.195 | 0.226 | **2,942** |
-| **LightGBM** (best PR-AUC) | 0.625 | **0.197** | 0.226 | 2,805 |
-| CatBoost | 0.622 | 0.194 | 0.221 | 2,776 |
-| Random Forest | 0.622 | 0.185 | 0.225 | 2,599 |
-| Logistic Regression | 0.625 | 0.180 | 0.217 | 2,204 |
-| Dummy baseline | 0.500 | 0.102 | 0.000 | — |
+| **CatBoost** (chosen on validation) | **5,338** | 0.596 | 0.181 | 2,047 |
+| Decision Tree | 5,133 | 0.599 | 0.159 | 2,134 |
+| LightGBM | 5,104 | 0.600 | 0.180 | 2,237 |
+| Logistic Regression | 4,501 | 0.602 | 0.173 | 1,673 |
+| XGBoost | 4,356 | 0.592 | 0.177 | 2,200 |
+| Random Forest | 4,069 | 0.590 | 0.172 | 2,146 |
+| Stacking | 3,542 | 0.584 | 0.163 | 1,616 |
+| MLP | 3,283 | 0.598 | 0.168 | −276 |
+| Dummy baseline | 0 | 0.500 | 0.102 | 0 |
 
-- Flagging the **top 10 % riskiest orders captures 22.7 % of bad reviews**, 2.3× a random policy; the top 20 % captures 35.4 %.
-- The strongest signal of a bad review is lateness: **9.3 % bad reviews for on-time orders vs 80.1 % for orders 8–14 days late**. Lateness is only known after delivery, so it is **excluded** from the model on purpose: the prediction is made at approval time.
-- Honest takeaway: at approval time the signal is weak (ROC-AUC ≈ 0.62). The value comes from **ranking** orders for cheap proactive interventions, not from precise classification.
+- Flagging the **top 10 % riskiest orders captures 21.8 % of bad reviews** (95 % interval: 20.1–23.6 %), about 2.2× a random policy; the top 20 % captures 32.1 %.
+- The strongest signal of a bad review is lateness: **9.3 % bad reviews for orders on time vs 80.2 % for orders 8–14 days late**. Lateness is only known after delivery, so it is **excluded** from the model on purpose: the prediction is made at approval time.
+- Honest takeaway: at approval time the signal is weak (test ROC-AUC ≈ 0.60). The value comes from **ranking** orders for cheap proactive interventions, not from precise classification.
+
+### How leakage and overfitting are controlled
+
+- **History as it was known.** A past review counts only if it had been answered before the order was approved, and a past delay only if that parcel had been delivered. An earlier version simply shifted the table by one order and reported 22.7 %; that let in reviews that did not exist yet.
+- **Labels too.** Training rows whose review was answered after the next period starts are removed, both between splits and inside each cross-validation fold.
+- **No test-set decisions.** Imputation is fitted on training data, and the model, the threshold and the ROI curve use validation.
+- **Overfitting check.** The same CatBoost model scores ROC-AUC 0.659 on training and 0.650 on validation. The drop to 0.596 on test appears in every model family, which points to change over time.
+- **Tests.** `tests/test_features.py` changes every future outcome and checks that past features stay identical.
+
+### Limits
+
+- `purchase_month` is a strong driver with less than two years of data, so part of its signal may not repeat.
+- The threshold does not transfer well over time: a fixed share of orders to review is more stable than a fixed score.
+- Orders later canceled or unavailable, and orders without a review, are left out.
+- Profit assumes that every flagged bad review is prevented. It is an illustrative score, not money saved.
+- The test period was measured more than once while these fixes were made.
 
 | File | Purpose |
 |---|---|
 | `notebook_eda_domain.ipynb` | Domain knowledge + rich EDA (10 sections, 18 code cells) |
 | `notebook_olist_integrated_business.ipynb` | Leakage-aware modelling + business analysis (8 sections, 24 code cells) |
+| `features.py` | Point-in-time history, label purging and temporal folds |
+| `model_registry.py` | Candidate models and grids, shared by notebook and dashboard |
+| `tests/test_features.py` | Leakage tests |
 | `dashboard_backend.py` | Model training, artifact generation, business scoring logic |
 | `app.py` | Streamlit interactive dashboard |
-| `requirements.txt` | Pinned Python dependencies |
-| `docs/presentation.pdf` | Final presentation with real notebook outputs |
+| `requirements.txt` | Python dependencies |
+| `docs/presentation.pdf` | Original course presentation; its model results predate the leakage fix |
 
 ---
 
@@ -73,7 +95,7 @@ kaggle datasets download -d olistbr/brazilian-ecommerce --unzip -p olist/
 
 ## Installation
 
-Python 3.9+ required.
+Tested with Python 3.11.
 
 ```bash
 pip install -r requirements.txt
@@ -85,6 +107,13 @@ Key pinned versions: `streamlit==1.30.0`, `scikit-learn==1.6.1`, `xgboost==3.1.1
 
 ```bash
 pip install catboost
+```
+
+Run the leakage tests with:
+
+```bash
+pip install pytest
+python -m pytest
 ```
 
 ---
@@ -108,7 +137,7 @@ Run first. Self-contained: loads all 9 CSVs and runs independently.
 9. Correlation Matrix & Multivariate Analysis
 10. EDA Summary — 10 business findings + 5 pre-model hypotheses
 
-**Key finding:** bad review rate rises from ~9% for on-time deliveries to ~80% for orders 8–14 days late. `is_late` has the highest Pearson correlation with `bad_review` (+0.364) but is excluded from the predictive model — it is only observable after delivery.
+**Key finding:** bad review rate rises from ~9% for on-time deliveries to ~80% for orders 8–14 days late. `is_late` has the highest Pearson correlation with `bad_review` (+0.396) but is excluded from the predictive model — it is only observable after delivery.
 
 ---
 
@@ -121,9 +150,9 @@ Run second. Depends on the same `olist/` data folder.
 1. Data Quality and Dataset Structure — missing %, duplicate keys, join quality, date anomalies
 2. Core Target Definition and Diagnostic EDA — score definition, delivery plots, seller stats
 3. Leakage Boundary and Prediction Moment — explicit allowed vs excluded feature list
-4. Modelling Base Table and Leakage-Aware Features — seller history via `shift(1) + expanding window`
+4. Modelling Base Table and Leakage-Aware Features — seller and category history as known at approval
 5. Temporal Split, Feature Set and Model Registry — 70/15/15 chronological split, 8 models
-6. Model Testing and Threshold Selection — GridSearchCV + TimeSeriesSplit, business profit threshold
+6. Model Testing and Threshold Selection — GridSearchCV with purged temporal folds, business profit threshold
 7. Business Interpretation and Operational Actions — capture curve, seller risk table, 4 actions
 8. Final Conclusions
 
@@ -148,7 +177,7 @@ Run second. Depends on the same `olist/` data folder.
 - `delivery_delay_days`, `is_late`, `carrier_delay_h` — realized after delivery
 - `review_score`, review text, review timestamps — outcome variables
 
-**Seller history features** — computed with `shift(1) + expanding window` per seller (chronologically sorted), so each order only sees the seller's history from prior orders. In production, these must be recomputed at each approval using only previously closed orders — never including the current order's outcome.
+**Seller and category history** — computed in `features.py` with only the reviews answered and the parcels delivered before each approval. Production must apply the same rule.
 
 ---
 
@@ -160,7 +189,7 @@ Run second. Depends on the same `olist/` data folder.
 streamlit run app.py
 ```
 
-**First run:** `dashboard_backend.py` trains all models, builds predictions, computes seller and geographic aggregations, and caches everything to `artifacts/dashboard_artifacts.pkl`. This takes **5–10 minutes** on a standard laptop.
+**First run:** `dashboard_backend.py` trains all models, builds predictions, computes seller and geographic aggregations, and caches everything to `artifacts/dashboard_artifacts.pkl`. This can take **20 minutes or more**, depending on the machine.
 
 **Subsequent runs:** artifacts load from cache. The dashboard starts in seconds.
 
@@ -175,7 +204,7 @@ streamlit run app.py
 
 | Tab | Content |
 |---|---|
-| Overview | KPIs: best model by profit, capture @10%, bad review rate, business profit · executive summary |
+| Overview | KPIs: model chosen on validation, capture @10%, bad review rate, business profit · executive summary |
 | Model Comparison | Leaderboard, profit bar chart, feature importance per model, library availability |
 | Decision Simulator | Order-level policy (flag top N%) or seller-level policy (top K sellers) · capture curve · projected profit vs random baseline |
 | Geography | Scatter map of Brazil by state — historical bad rate, predicted risk, flagged share, order volume |
@@ -184,9 +213,9 @@ streamlit run app.py
 ### Key constants in `dashboard_backend.py`
 
 ```python
-BUSINESS_GAIN_TRUE_POSITIVE = 25        # R$ saved per averted bad review
+BUSINESS_GAIN_TRUE_POSITIVE = 25        # assumed R$ value of an averted bad review
 BUSINESS_COST_PER_FLAG      = 4         # R$ cost per proactive intervention per order
-CACHE_VERSION = "v3_grid_roi_hypotheses_geo_clip" # bump to invalidate and retrain
+CACHE_VERSION = "v4_point_in_time_history" # bump to invalidate and retrain
 DATA_DIR  = Path("olist")               # dataset folder
 CACHE_DIR = Path("artifacts")           # auto-generated cache folder
 ```
@@ -198,11 +227,11 @@ CACHE_DIR = Path("artifacts")           # auto-generated cache folder
 | Metric | Value |
 |---|---|
 | Bad review rate (overall) | 14.7% |
-| Optimal classification threshold | ~0.20 (profit-maximising) |
-| Bad reviews captured at 10% intervention | ~22.7% |
-| Uplift over random policy at 10% | +12.7 pp |
+| Classification threshold chosen on validation | 0.20 |
+| Bad reviews captured at 10% intervention | 21.8% |
+| Uplift over random policy at 10% | +11.8 pp |
 
-**Recommended policy:** flag the top 15–20% of orders by predicted risk score at approval time. Each intervention costs R$4; each averted bad review saves ~R$25.
+**Recommended policy:** review a fixed share of orders, starting with the riskiest 10%. The project assumes R$4 per intervention and R$25 per averted bad review; both should be replaced with real costs.
 
 **Four operational actions (from Section 7 of the modelling notebook):**
 
