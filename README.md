@@ -6,7 +6,7 @@
 
 ### AI Impact Analysis in Business · Universidad Alfonso X el Sabio · 2026
 
-**Lorenzo Ferrer De Oya · Ariel Nuñez Valencia**
+**Lorenzo Ferrer De Oya**
 
 ---
 
